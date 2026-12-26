@@ -1,0 +1,170 @@
+name: Build Router Peak
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      version_name:
+        description: "Release version name, for example 2.5.0-beta.1"
+        required: true
+        type: string
+      version_code:
+        description: "Increasing integer version code, greater than every installed build"
+        required: true
+        type: string
+      prerelease:
+        description: "Publish as a prerelease"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    if: github.event_name != 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Unzip Router-Peak.zip if present
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -f Router-Peak.zip ]; then
+            rm -rf _routerpeak_source
+            mkdir -p _routerpeak_source
+            unzip -q Router-Peak.zip -d _routerpeak_source
+            if [ -f _routerpeak_source/app/build.gradle.kts ]; then
+              src="_routerpeak_source"
+            else
+              nested="$(find _routerpeak_source -maxdepth 3 -path '*/app/build.gradle.kts' | head -n 1)"
+              test -n "$nested"
+              src="$(dirname "$(dirname "$nested")")"
+            fi
+            # Never build from a zip that contains a signing key.
+            if find "$src" \( -iname '*.keystore' -o -iname '*.jks' \) | grep -q .; then
+              echo "::error::Router-Peak.zip contains a signing keystore. Remove it and use GitHub Secrets."
+              exit 1
+            fi
+            cp -a "$src"/. .
+            rm -rf _routerpeak_source Router-Peak.zip
+          fi
+          test -f app/build.gradle.kts
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: JavaScript tests
+        run: npm test
+      - uses: actions/setup-java@v4
+        with:
+          java-version: "17"
+          distribution: "temurin"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.4"
+      - name: Generate Gradle wrapper
+        run: gradle wrapper --gradle-version 8.4 --distribution-type bin
+      - name: Unit tests and debug build
+        run: ./gradlew testDebugUnitTest assembleDebug --no-daemon
+      - name: Android lint (report first, then make blocking)
+        continue-on-error: true
+        run: ./gradlew lintDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: RouterPeak-debug-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+
+  release:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: write
+    env:
+      VERSION_NAME: ${{ inputs.version_name }}
+      VERSION_CODE: ${{ inputs.version_code }}
+      ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+      ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+      ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Unzip Router-Peak.zip if present
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -f Router-Peak.zip ]; then
+            rm -rf _routerpeak_source
+            mkdir -p _routerpeak_source
+            unzip -q Router-Peak.zip -d _routerpeak_source
+            if [ -f _routerpeak_source/app/build.gradle.kts ]; then
+              src="_routerpeak_source"
+            else
+              nested="$(find _routerpeak_source -maxdepth 3 -path '*/app/build.gradle.kts' | head -n 1)"
+              test -n "$nested"
+              src="$(dirname "$(dirname "$nested")")"
+            fi
+            # Never build from a zip that contains a signing key.
+            if find "$src" \( -iname '*.keystore' -o -iname '*.jks' \) | grep -q .; then
+              echo "::error::Router-Peak.zip contains a signing keystore. Remove it and use GitHub Secrets."
+              exit 1
+            fi
+            cp -a "$src"/. .
+            rm -rf _routerpeak_source Router-Peak.zip
+          fi
+          test -f app/build.gradle.kts
+
+      - uses: actions/setup-java@v4
+        with:
+          java-version: "17"
+          distribution: "temurin"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.4"
+      - name: Validate release inputs and signing secrets
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$VERSION_NAME" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9.-]+)?$ ]]
+          [[ "$VERSION_CODE" =~ ^[0-9]+$ ]]
+          test -n "$ANDROID_KEYSTORE_BASE64"
+          test -n "$ANDROID_KEYSTORE_PASSWORD"
+          test -n "$ANDROID_KEY_ALIAS"
+          test -n "$ANDROID_KEY_PASSWORD"
+          umask 077
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/routerpeak-release.keystore"
+          echo "ANDROID_KEYSTORE_PATH=$RUNNER_TEMP/routerpeak-release.keystore" >> "$GITHUB_ENV"
+      - name: Generate Gradle wrapper
+        run: gradle wrapper --gradle-version 8.4 --distribution-type bin
+      - name: Test and build signed release APK
+        run: ./gradlew testDebugUnitTest assembleRelease --no-daemon
+      - name: Prepare release assets and checksum
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s app/build/outputs/apk/release/app-release.apk
+          cp app/build/outputs/apk/release/app-release.apk RouterPeak.apk
+          sha256sum RouterPeak.apk > RouterPeak.apk.sha256
+          cat RouterPeak.apk.sha256
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PRERELEASE: ${{ inputs.prerelease }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          args=()
+          if [ "$PRERELEASE" = "true" ]; then args+=(--prerelease); fi
+          gh release create "v$VERSION_NAME" RouterPeak.apk RouterPeak.apk.sha256 \
+            --title "Router Peak $VERSION_NAME" \
+            --notes "versionCode: $VERSION_CODE" \
+            "${args[@]}"
