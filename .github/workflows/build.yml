@@ -25,7 +25,7 @@ permissions:
 
 jobs:
   ci:
-    if: github.event_name != 'workflow_dispatch'
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
@@ -82,14 +82,15 @@ jobs:
           if-no-files-found: error
 
   release:
-    if: github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_dispatch' || github.event_name == 'push'
     runs-on: ubuntu-latest
     timeout-minutes: 25
     permissions:
       contents: write
     env:
-      VERSION_NAME: ${{ inputs.version_name }}
-      VERSION_CODE: ${{ inputs.version_code }}
+      INPUT_VERSION_NAME: ${{ inputs.version_name }}
+      INPUT_VERSION_CODE: ${{ inputs.version_code }}
+      INPUT_PRERELEASE: ${{ inputs.prerelease }}
       ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
       ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
       ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
@@ -121,6 +122,21 @@ jobs:
           fi
           test -f app/build.gradle.kts
 
+      - name: Determine version (automatic on push)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+            echo "VERSION_NAME=$INPUT_VERSION_NAME" >> "$GITHUB_ENV"
+            echo "VERSION_CODE=$INPUT_VERSION_CODE" >> "$GITHUB_ENV"
+            echo "PRERELEASE=$INPUT_PRERELEASE" >> "$GITHUB_ENV"
+          else
+            base="2.5.0"
+            if [ -f VERSION ]; then base="$(tr -d ' \t\r\n' < VERSION)"; fi
+            echo "VERSION_NAME=${base}-beta.${GITHUB_RUN_NUMBER}" >> "$GITHUB_ENV"
+            echo "VERSION_CODE=$((250 + GITHUB_RUN_NUMBER))" >> "$GITHUB_ENV"
+            echo "PRERELEASE=true" >> "$GITHUB_ENV"
+          fi
       - uses: actions/setup-java@v4
         with:
           java-version: "17"
@@ -134,14 +150,16 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          [[ "$VERSION_NAME" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9.-]+)?$ ]]
-          [[ "$VERSION_CODE" =~ ^[0-9]+$ ]]
-          test -n "$ANDROID_KEYSTORE_BASE64"
-          test -n "$ANDROID_KEYSTORE_PASSWORD"
-          test -n "$ANDROID_KEY_ALIAS"
-          test -n "$ANDROID_KEY_PASSWORD"
+          fail() { echo "::error::$1"; exit 1; }
+          [[ "$VERSION_NAME" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9.-]+)?$ ]] || fail "version_name is invalid; use for example 2.5.0-beta.1"
+          [[ "$VERSION_CODE" =~ ^[0-9]+$ ]] || fail "version_code must be a number, for example 249"
+          [ -n "$ANDROID_KEYSTORE_BASE64" ] || fail "Missing secret: ANDROID_KEYSTORE_BASE64"
+          [ -n "$ANDROID_KEYSTORE_PASSWORD" ] || fail "Missing secret: ANDROID_KEYSTORE_PASSWORD"
+          [ -n "$ANDROID_KEY_ALIAS" ] || fail "Missing secret: ANDROID_KEY_ALIAS"
+          [ -n "$ANDROID_KEY_PASSWORD" ] || fail "Missing secret: ANDROID_KEY_PASSWORD"
           umask 077
-          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/routerpeak-release.keystore"
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d ' \t\r\n' | base64 --decode > "$RUNNER_TEMP/routerpeak-release.keystore" || fail "ANDROID_KEYSTORE_BASE64 is not valid Base64"
+          [ -s "$RUNNER_TEMP/routerpeak-release.keystore" ] || fail "Decoded keystore is empty"
           echo "ANDROID_KEYSTORE_PATH=$RUNNER_TEMP/routerpeak-release.keystore" >> "$GITHUB_ENV"
       - name: Generate Gradle wrapper
         run: gradle wrapper --gradle-version 8.4 --distribution-type bin
@@ -158,7 +176,6 @@ jobs:
       - name: Publish GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
-          PRERELEASE: ${{ inputs.prerelease }}
         shell: bash
         run: |
           set -euo pipefail
